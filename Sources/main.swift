@@ -11,6 +11,7 @@ struct TrackInfo: Equatable {
     var artist: String
     var album: String
     var durationMs: Int
+    var artworkURL: String? = nil
 }
 
 struct PlayerSnapshot {
@@ -52,6 +53,7 @@ final class SpotifyBridge {
         set trackAlbum to ""
         set trackDuration to 0
         set trackPos to 0
+        set trackArtwork to ""
         try
             set currentTr to current track
             try
@@ -69,11 +71,14 @@ final class SpotifyBridge {
             try
                 set trackDuration to (duration of currentTr)
             end try
+            try
+                set trackArtwork to (artwork url of currentTr as text)
+            end try
         end try
         try
             set trackPos to (round ((player position) * 1000))
         end try
-        return {stateText, trackID, trackName, trackArtist, trackAlbum, trackDuration, trackPos}
+        return {stateText, trackID, trackName, trackArtist, trackAlbum, trackDuration, trackPos, trackArtwork}
     end tell
     """
 
@@ -116,12 +121,14 @@ final class SpotifyBridge {
         let rawDur = (info["Duration"] as? NSNumber)?.doubleValue ?? 0
         let durationMs = rawDur > 10000 ? Int(rawDur.rounded()) : Int((rawDur * 1000).rounded())
         let posSec = (info["Playback Position"] as? NSNumber)?.doubleValue ?? 0
+        let artURL = info["Artwork URL"] as? String
         let track = TrackInfo(
             id: info["Track ID"] as? String ?? "",
             title: name,
             artist: info["Artist"] as? String ?? "",
             album: info["Album"] as? String ?? "",
-            durationMs: durationMs
+            durationMs: durationMs,
+            artworkURL: (artURL?.isEmpty == false) ? artURL : nil
         )
         notifSnapshot = PlayerSnapshot(
             running: true,
@@ -241,12 +248,14 @@ final class SpotifyBridge {
             return PlayerSnapshot(running: true, source: "Spotify", state: "stopped", track: nil, positionMs: 0)
         }
 
+        let artStr = desc.numberOfItems >= 8 ? (desc.atIndex(8)?.stringValue ?? "") : ""
         let track = TrackInfo(
             id: desc.atIndex(2)?.stringValue ?? "",
             title: title,
             artist: desc.atIndex(4)?.stringValue ?? "",
             album: desc.atIndex(5)?.stringValue ?? "",
-            durationMs: descriptorInt(desc.atIndex(6))
+            durationMs: descriptorInt(desc.atIndex(6)),
+            artworkURL: artStr.isEmpty ? nil : artStr
         )
         return PlayerSnapshot(
             running: true,
@@ -465,9 +474,11 @@ final class Engine {
     private let spotify = SpotifyBridge()
     private let appleMusic = AppleMusicBridge()
     private let store = LyricsStore()
+    private let artworkStore = ArtworkStore()
 
     var onWantVisible: ((Bool) -> Void)?
     var onStatusChanged: (() -> Void)?
+    var onGradientChanged: ((AccentGradient?) -> Void)?
     private(set) var wanted = false
     var offset = 0.0                         // user sync nudge (seconds)
     var customizeWindowOpen = false
@@ -561,6 +572,8 @@ final class Engine {
                 track = nil
                 lyrics = []
                 load = .idle
+                view.setBackgroundGradient(nil)
+                onGradientChanged?(nil)
                 lyricsSummary = shouldShowPreview ? "Preview mode active" : "Waiting for playback"
                 if shouldShowPreview {
                     if !wanted {
@@ -601,6 +614,11 @@ final class Engine {
             load = .loading
             shownKey = ""
             lyricsSummary = "Lyrics: Searching LRCLIB..."
+            artworkStore.gradient(for: tr, source: s.source) { [weak self] grad in
+                guard let self = self, self.track == tr else { return }
+                self.view.setBackgroundGradient(grad)
+                self.onGradientChanged?(grad)
+            }
             store.lyrics(for: tr) { [weak self] lines in
                 guard let self = self, self.track == tr else { return }
                 self.lyrics = lines
@@ -643,6 +661,8 @@ final class Engine {
             view.setPlaying(true)
             view.setTrackProgress(Double(idx + 1) / Double(previewLines.count))
             if key != shownKey {
+                let sampleGrad: AccentGradient = (idx == 2) ? .previewLight : .previewDark
+                view.setBackgroundGradient(sampleGrad)
                 view.present(previewLines[idx], lit: false)
                 shownKey = key
             }
@@ -695,6 +715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var permissionItem: NSMenuItem!
     private var toggleItem: NSMenuItem!
     private var previewItem: NSMenuItem!
+    private var gradientBgItem: NSMenuItem!
     private var offsetItem: NSMenuItem!
     private var appleMusicItem: NSMenuItem!
     private var positionItems: [LyricAlignment: NSMenuItem] = [:]
@@ -709,10 +730,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildMenu()
 
         tb.onTrayTap = { [weak self] in self?.toggleFromTray() }
+        tb.view.onHoldToggleBackground = { SettingsStore.shared.toggleBackgroundMode() }
+        tb.view.onBoundsWidthChanged = { [weak self] w in self?.customizeWindow.updateDetectedStripWidth(w) }
         tb.updateTrayRegistration(enabled: settings.showControlStripButton)
 
         engine.onWantVisible = { [weak self] v in self?.setVisible(v) }
         engine.onStatusChanged = { [weak self] in self?.refreshMenuStatus() }
+        engine.onGradientChanged = { [weak self] grad in self?.customizeWindow.updateLiveTrackGradient(grad) }
 
         customizeWindow.onWindowVisibilityChanged = { [weak self] isOpen in
             guard let self = self else { return }
@@ -830,6 +854,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previewItem.target = self
         m.addItem(previewItem)
 
+        gradientBgItem = NSMenuItem(title: "Cover Art Gradient Background", action: #selector(toggleCoverBackground), keyEquivalent: "")
+        gradientBgItem.target = self
+        m.addItem(gradientBgItem)
+
         m.addItem(.separator())
 
         // Position submenu
@@ -892,6 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         toggleItem.state = enabled ? .on : .off
         previewItem.state = settings.previewWhenIdle ? .on : .off
+        gradientBgItem.state = (settings.backgroundMode == .coverGradient) ? .on : .off
         appleMusicItem.state = settings.supportAppleMusic ? .on : .off
 
         for (align, item) in positionItems {
@@ -939,6 +968,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenuStatus()
     }
 
+    @objc private func toggleCoverBackground() {
+        settings.toggleBackgroundMode()
+    }
+
     @objc private func selectAlignment(_ sender: NSMenuItem) {
         if let raw = sender.representedObject as? String, let align = LyricAlignment(rawValue: raw) {
             settings.alignment = align
@@ -953,6 +986,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openCustomize() {
         customizeWindow.showWindowAndActivate()
+        if tb.isPresented && tb.view.bounds.width > 120 {
+            customizeWindow.updateDetectedStripWidth(tb.view.bounds.width)
+        }
     }
 
     @objc private func toggleAppleMusic() {

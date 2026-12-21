@@ -15,11 +15,11 @@ final class TBController: NSObject, NSTouchBarDelegate {
 
     override init() {
         let screenSize = TLTouchBarScreenSize()
-        let initialWidth = max(600, screenSize.width)
-        view = LyricsView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: 30))
+        let initialWidth = max(2000, screenSize.width)
+        view = LyricsView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: 30), preferredWidth: initialWidth)
         view.translatesAutoresizingMaskIntoConstraints = false
-        // Allow NSTouchBar to stretch or shrink LyricsView to fit any Touch Bar hardware
-        // (13" M1/M2 physical Esc, system close button, or beside Control Strip).
+        // Allow NSTouchBar to stretch or shrink LyricsView to fill 100% of the available
+        // Touch Bar strip on any MacBook Pro (with or without Control Strip / close box).
         view.setContentHuggingPriority(.init(1), for: .horizontal)
         view.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         view.setContentHuggingPriority(.required, for: .vertical)
@@ -31,7 +31,8 @@ final class TBController: NSObject, NSTouchBarDelegate {
         let b = NSTouchBar()
         b.delegate = self
         b.defaultItemIdentifiers = [TBController.itemID]
-        b.principalItemIdentifier = TBController.itemID
+        // Do NOT set principalItemIdentifier: AppKit caps principal items to symmetric
+        // center width (~445pt) instead of allowing full-strip edge-to-edge width.
         return b
     }
 

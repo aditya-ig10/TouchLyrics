@@ -1,6 +1,6 @@
 import Cocoa
 
-final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
+final class CustomizeWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     var onWindowVisibilityChanged: ((Bool) -> Void)?
 
     private let settings = SettingsStore.shared
@@ -9,11 +9,16 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
     private var previewWidthConstraint: NSLayoutConstraint!
     private var previewTimer: Timer?
     private var previewProgress: CGFloat = 0.35
+    private var liveTrackGradient: AccentGradient?
+    private var detectedStripWidth: Double = 0
 
+    private var previewLabel: NSTextField!
     private var alignmentControl: NSSegmentedControl!
     private var placementControl: NSSegmentedControl!
+    private var backgroundControl: NSSegmentedControl!
     private var widthSlider: NSSlider!
-    private var widthValueLabel: NSTextField!
+    private var widthInputField: NSTextField!
+    private var fullWidthButton: NSButton!
     private var offsetSlider: NSSlider!
     private var offsetValueLabel: NSTextField!
     private var marginSlider: NSSlider!
@@ -30,7 +35,7 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
 
     init() {
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 550),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -66,6 +71,20 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         onWindowVisibilityChanged?(true)
     }
 
+    func updateLiveTrackGradient(_ gradient: AccentGradient?) {
+        liveTrackGradient = gradient
+        previewLyricsView.setBackgroundGradient(gradient ?? .previewDark)
+    }
+
+    func updateDetectedStripWidth(_ width: CGFloat) {
+        let w = Double(width.rounded())
+        guard w > 120 else { return }
+        if abs(detectedStripWidth - w) >= 1 {
+            detectedStripWidth = w
+            syncControlsFromSettings()
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         previewTimer?.invalidate()
         previewTimer = nil
@@ -78,7 +97,7 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 14
+        root.spacing = 12
         root.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
         root.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(root)
@@ -89,13 +108,11 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
             root.trailingAnchor.constraint(equalTo: content.trailingAnchor),
         ])
 
-        // Preview header
-        let previewLabel = NSTextField(labelWithString: "Live Touch Bar Preview (dashed box = lyrics zone)")
+        previewLabel = NSTextField(labelWithString: "Live Touch Bar Preview (press & hold Touch Bar anytime to toggle Cover Art Gradient)")
         previewLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         previewLabel.textColor = .secondaryLabelColor
         root.addArrangedSubview(previewLabel)
 
-        // Mock Touch Bar bezel
         let bezel = NSView()
         bezel.wantsLayer = true
         bezel.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 1).cgColor
@@ -107,7 +124,6 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         root.addArrangedSubview(bezel)
         bezel.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40).isActive = true
 
-        // Inner Touch Bar row (lyrics + optional mock control strip)
         let barRow = NSStackView()
         barRow.orientation = .horizontal
         barRow.spacing = 6
@@ -121,7 +137,6 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
             barRow.heightAnchor.constraint(equalToConstant: 30)
         ])
 
-        // System close button (X) hint on left
         let closeHint = NSTextField(labelWithString: "✕")
         closeHint.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         closeHint.alignment = .center
@@ -135,10 +150,11 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         barRow.addArrangedSubview(closeHint)
 
         previewLyricsView = LyricsView(
-            frame: NSRect(x: 0, y: 0, width: 490, height: 30),
-            config: settings.layoutConfig,
-            preferredWidth: 490,
-            showZoneGuide: true
+            frame: NSRect(x: 0, y: 0, width: 510, height: 30),
+            config: previewConfig(),
+            preferredWidth: 510,
+            showZoneGuide: true,
+            enableHoldGesture: false
         )
         previewLyricsView.translatesAutoresizingMaskIntoConstraints = false
         previewLyricsView.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -167,12 +183,37 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         ])
         barRow.addArrangedSubview(controlStripMock)
 
-        // Controls grid
+        // Controls
         alignmentControl = NSSegmentedControl(labels: ["Left", "Center", "Right"], trackingMode: .selectOne, target: self, action: #selector(alignmentChanged))
         placementControl = NSSegmentedControl(labels: ["Full Touch Bar", "Beside Control Strip"], trackingMode: .selectOne, target: self, action: #selector(placementChanged))
+        backgroundControl = NSSegmentedControl(labels: ["Default Dark", "Cover Art Gradient"], trackingMode: .selectOne, target: self, action: #selector(backgroundChanged))
         noteControl = NSSegmentedControl(labels: ["Beside Lyric", "Left Edge", "Hidden"], trackingMode: .selectOne, target: self, action: #selector(noteChanged))
 
-        (widthSlider, widthValueLabel) = makeSliderRow(min: 25, max: 100, value: 100, action: #selector(widthChanged))
+        // Manual width slider + editable pt field + Full button
+        widthSlider = NSSlider(value: 1085, minValue: 140, maxValue: 1085, target: self, action: #selector(widthSliderChanged))
+        widthSlider.isContinuous = true
+        widthSlider.widthAnchor.constraint(equalToConstant: 220).isActive = true
+
+        widthInputField = NSTextField(string: "Full")
+        widthInputField.alignment = .right
+        widthInputField.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        widthInputField.target = self
+        widthInputField.action = #selector(widthInputCommitted)
+        widthInputField.delegate = self
+        widthInputField.widthAnchor.constraint(equalToConstant: 56).isActive = true
+
+        let ptLabel = NSTextField(labelWithString: "pt")
+        ptLabel.font = NSFont.systemFont(ofSize: 12)
+        ptLabel.textColor = .secondaryLabelColor
+
+        fullWidthButton = NSButton(title: "Full", target: self, action: #selector(setFullWidth))
+        fullWidthButton.bezelStyle = .rounded
+        fullWidthButton.controlSize = .small
+
+        let widthContainer = NSStackView(views: [widthSlider, widthInputField, ptLabel, fullWidthButton])
+        widthContainer.orientation = .horizontal
+        widthContainer.spacing = 6
+
         (offsetSlider, offsetValueLabel) = makeSliderRow(min: -300, max: 300, value: 0, action: #selector(offsetChanged))
         (marginSlider, marginValueLabel) = makeSliderRow(min: 0, max: 80, value: 16, action: #selector(marginChanged))
         (verticalSlider, verticalValueLabel) = makeSliderRow(min: -6, max: 6, value: 0, action: #selector(verticalChanged))
@@ -189,7 +230,8 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         let grid = NSGridView(views: [
             [makeTitle("Position"), alignmentControl],
             [makeTitle("Touch Bar Mode"), placementControl],
-            [makeTitle("Lyrics Width"), makeSliderContainer(widthSlider, widthValueLabel)],
+            [makeTitle("Background"), backgroundControl],
+            [makeTitle("Width (Manual)"), widthContainer],
             [makeTitle("Horizontal Offset"), offsetContainer],
             [makeTitle("Edge Padding"), makeSliderContainer(marginSlider, marginValueLabel)],
             [makeTitle("Vertical Offset"), makeSliderContainer(verticalSlider, verticalValueLabel)],
@@ -203,7 +245,6 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         root.addArrangedSubview(grid)
         grid.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40).isActive = true
 
-        // Checkboxes
         progressCheck = NSButton(checkboxWithTitle: "Show bottom progress bar", target: self, action: #selector(toggleProgress))
         karaokeCheck = NSButton(checkboxWithTitle: "Karaoke sweep highlight", target: self, action: #selector(toggleKaraoke))
         trayCheck = NSButton(checkboxWithTitle: "Show ♪ toggle button in Control Strip", target: self, action: #selector(toggleTray))
@@ -225,7 +266,6 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         checkRow.alignment = .top
         root.addArrangedSubview(checkRow)
 
-        // Bottom buttons
         let resetBtn = NSButton(title: "Reset Defaults", target: self, action: #selector(resetDefaults))
         resetBtn.bezelStyle = .rounded
 
@@ -245,6 +285,23 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         previewLyricsView.present("Dancing through the night — TouchLyrics", lit: false)
         previewLyricsView.setTrackProgress(0.45)
         previewLyricsView.setPlaying(true)
+        previewLyricsView.setBackgroundGradient(liveTrackGradient ?? .previewDark, animated: false)
+    }
+
+    private func effectiveMaxStripWidth() -> Double {
+        if detectedStripWidth > 140 { return detectedStripWidth }
+        let screenW = Double(TLTouchBarScreenSize().width)
+        return settings.placementMode == .fullBar
+            ? max(940.0, screenW)
+            : 640.0
+    }
+
+    private func previewConfig() -> LayoutConfig {
+        var cfg = settings.layoutConfig
+        let refWidth = effectiveMaxStripWidth()
+        let previewW = max(240.0, Double(previewLyricsView?.bounds.width ?? 510))
+        cfg.previewWidthScale = min(1.0, previewW / refWidth)
+        return cfg
     }
 
     private func makeTitle(_ text: String) -> NSTextField {
@@ -297,8 +354,30 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         placementControl.selectedSegment = settings.placementMode == .fullBar ? 0 : 1
         controlStripMock.isHidden = (settings.placementMode == .fullBar)
 
-        widthSlider.doubleValue = settings.widthFraction * 100
-        widthValueLabel.stringValue = "\(Int((settings.widthFraction * 100).rounded()))%"
+        backgroundControl.selectedSegment = settings.backgroundMode == .defaultDark ? 0 : 1
+
+        let stripMax = effectiveMaxStripWidth()
+        widthSlider.maxValue = max(200, stripMax)
+        if detectedStripWidth > 140 {
+            previewLabel.stringValue = "Live Touch Bar Preview (detected strip: \(Int(detectedStripWidth)) pt · hold Touch Bar to switch background)"
+        } else {
+            previewLabel.stringValue = "Live Touch Bar Preview (press & hold Touch Bar anytime to toggle Cover Art Gradient)"
+        }
+
+        let manual = settings.manualWidthPt
+        if manual <= 0 || manual >= stripMax - 2 {
+            widthSlider.doubleValue = widthSlider.maxValue
+            if window?.firstResponder != widthInputField.currentEditor() {
+                widthInputField.stringValue = "Full"
+            }
+            fullWidthButton.isEnabled = false
+        } else {
+            widthSlider.doubleValue = min(manual, widthSlider.maxValue)
+            if window?.firstResponder != widthInputField.currentEditor() {
+                widthInputField.stringValue = "\(Int(manual.rounded()))"
+            }
+            fullWidthButton.isEnabled = true
+        }
 
         offsetSlider.doubleValue = settings.horizontalOffset
         offsetValueLabel.stringValue = String(format: "%+.0f pt", settings.horizontalOffset)
@@ -323,7 +402,12 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         trayCheck.state = settings.showControlStripButton ? .on : .off
         previewIdleCheck.state = settings.previewWhenIdle ? .on : .off
 
-        previewLyricsView.applyConfig(settings.layoutConfig)
+        previewLyricsView.setBackgroundGradient(liveTrackGradient ?? .previewDark)
+        // Update preview after stack layout settles if Control Strip visibility changed.
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.previewLyricsView.applyConfig(self.previewConfig())
+        }
     }
 
     @objc private func alignmentChanged() {
@@ -336,8 +420,45 @@ final class CustomizeWindowController: NSWindowController, NSWindowDelegate {
         settings.placementMode = placementControl.selectedSegment == 0 ? .fullBar : .besideControlStrip
     }
 
-    @objc private func widthChanged() {
-        settings.widthFraction = widthSlider.doubleValue / 100.0
+    @objc private func backgroundChanged() {
+        settings.backgroundMode = backgroundControl.selectedSegment == 0 ? .defaultDark : .coverGradient
+    }
+
+    @objc private func widthSliderChanged() {
+        let val = widthSlider.doubleValue.rounded()
+        if val >= widthSlider.maxValue - 2 {
+            settings.manualWidthPt = 0
+        } else {
+            settings.manualWidthPt = val
+        }
+    }
+
+    @objc private func widthInputCommitted() {
+        applyWidthText(widthInputField.stringValue)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if (obj.object as? NSTextField) === widthInputField {
+            applyWidthText(widthInputField.stringValue)
+        }
+    }
+
+    private func applyWidthText(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == "full" || trimmed == "auto" || trimmed == "0" {
+            settings.manualWidthPt = 0
+            return
+        }
+        let digitsOnly = trimmed.replacingOccurrences(of: "pt", with: "").trimmingCharacters(in: .whitespaces)
+        if let val = Double(digitsOnly), val > 0 {
+            settings.manualWidthPt = val
+        } else {
+            syncControlsFromSettings()
+        }
+    }
+
+    @objc private func setFullWidth() {
+        settings.manualWidthPt = 0
     }
 
     @objc private func offsetChanged() {
